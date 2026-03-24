@@ -1,0 +1,11 @@
+// Copy this file to config.js and fill in your values after deploying with SAM.
+// config.js is gitignored — never commit real values.
+// Values are output by: sam deploy (see stack Outputs)
+window.AGENT_STUDIO_CONFIG = {
+    API_URL: "https://<api-gateway-id>.execute-api.<region>.amazonaws.com/<stage>",
+    USER_POOL_ID: "<cognito-user-pool-id>",
+    CLIENT_ID: "<cognito-app-client-id>",
+    REGION: "<aws-region>",
+    FRONTEND_URL: "http://<s3-bucket-name>.s3-website-<region>.amazonaws.com",
+    GOOGLE_CLIENT_ID: "<google-oauth-client-id>.apps.googleusercontent.com"
+};

@@ -1,0 +1,950 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: HireNova.ai - AI-powered digital employees for small business owners
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: hirenova
+  Stage:
+    Type: String
+    Default: dev
+  AnthropicApiKey:
+    Type: String
+    NoEcho: true
+  GoogleClientId:
+    Type: String
+  GoogleClientSecret:
+    Type: String
+    NoEcho: true
+  AdminEmail:
+    Type: String
+  FrontendUrl:
+    Type: String
+    Default: ""
+    Description: >
+      Override for frontend origin URL (OAuth redirects + Stripe success/cancel).
+      Leave empty to auto-resolve to the CloudFront distribution domain.
+      Set to http://localhost:3000 for local development.
+  StripeSecretKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Stripe secret key (sk_live_... or sk_test_...)
+  StripeWebhookSecret:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Stripe webhook signing secret (whsec_...)
+  StripePriceIdPro:
+    Type: String
+    Default: ""
+    Description: Stripe Price ID for the Pro plan ($29/mo)
+  StripePriceIdBusiness:
+    Type: String
+    Default: ""
+    Description: Stripe Price ID for the Business plan ($79/mo)
+  OAuthRedirectBaseUrl:
+    Type: String
+    Default: ""
+    Description: >
+      API Gateway base URL used as the Google OAuth redirect base, e.g.
+      https://dl5x6x1tdk.execute-api.us-east-1.amazonaws.com/dev.
+      Populated automatically by deploy.sh after the first deployment.
+  DefaultUserId:
+    Type: String
+    Default: ""
+    Description: >
+      Phase 1 single-user fallback: Cognito sub of the first user.
+      EventBridge-triggered agents read this when no user_id is in the event payload.
+      Set to the user's Cognito sub after first login.
+
+Conditions:
+  # True when the caller explicitly passes a FrontendUrl override (e.g. localhost for dev)
+  HasFrontendUrl: !Not [!Equals [!Ref FrontendUrl, ""]]
+  HasOAuthRedirectBaseUrl: !Not [!Equals [!Ref OAuthRedirectBaseUrl, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 60
+    MemorySize: 256
+    Tracing: Active
+
+Resources:
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${ProjectName}-${Stage}-users"
+      AutoVerifiedAttributes:
+        - email
+      UsernameAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          RequireUppercase: true
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "${ProjectName}-${Stage}-web"
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Sub "${ProjectName}-${Stage}-auth"
+      UserPoolId: !Ref UserPool
+
+  AdminUser:
+    Type: AWS::Cognito::UserPoolUser
+    Properties:
+      UserPoolId: !Ref UserPool
+      Username: !Ref AdminEmail
+      UserAttributes:
+        - Name: email
+          Value: !Ref AdminEmail
+
+  # hirenova-users: Primary user profile and business context
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${ProjectName}-${Stage}-users"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+
+  # hirenova-agents: Agent configurations per user
+  AgentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${ProjectName}-${Stage}-agents"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+
+  # hirenova-activity: Central activity log — powers dashboard feed and analytics
+  ActivityTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${ProjectName}-${Stage}-activity"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: agent_type
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+        - AttributeName: user_status
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: agent_type-index
+          KeySchema:
+            - AttributeName: agent_type
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: status-index
+          KeySchema:
+            - AttributeName: user_status
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # hirenova-drafts: Pending drafts awaiting user approval
+  DraftsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${ProjectName}-${Stage}-drafts"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+
+  # hirenova-contacts: Agent-built knowledge about contacts and leads
+  ContactsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${ProjectName}-${Stage}-contacts"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: user_followup
+          AttributeType: S
+        - AttributeName: follow_up_due_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: follow_up-index
+          KeySchema:
+            - AttributeName: user_followup
+              KeyType: HASH
+            - AttributeName: follow_up_due_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # hirenova-agent-memory: Persistent per-user context that agents learn over time
+  AgentMemoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${ProjectName}-${Stage}-agent-memory"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+
+  # hirenova-tokens: OAuth tokens for Gmail and Google Calendar
+  UserTokensTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${ProjectName}-${Stage}-tokens"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+        - AttributeName: provider
+          AttributeType: S
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+        - AttributeName: provider
+          KeyType: RANGE
+
+  ApiKeysSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${ProjectName}-${Stage}-api-keys"
+      SecretString: !Sub >
+        {
+          "ANTHROPIC_API_KEY": "${AnthropicApiKey}",
+          "GOOGLE_CLIENT_ID": "${GoogleClientId}",
+          "GOOGLE_CLIENT_SECRET": "${GoogleClientSecret}",
+          "STRIPE_SECRET_KEY": "${StripeSecretKey}",
+          "STRIPE_WEBHOOK_SECRET": "${StripeWebhookSecret}"
+        }
+
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Stage}-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource:
+                  - !GetAtt UsersTable.Arn
+                  - !GetAtt AgentsTable.Arn
+                  - !Sub "${ActivityTable.Arn}/index/*"
+                  - !GetAtt ActivityTable.Arn
+                  - !GetAtt DraftsTable.Arn
+                  - !Sub "${ContactsTable.Arn}/index/*"
+                  - !GetAtt ContactsTable.Arn
+                  - !GetAtt AgentMemoryTable.Arn
+                  - !GetAtt UserTokensTable.Arn
+        - PolicyName: SecretsAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref ApiKeysSecret
+        - PolicyName: SESAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ses:SendEmail
+                  - ses:SendRawEmail
+                Resource: "*"
+        - PolicyName: LambdaInvokeAgents
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-${Stage}-inbox-manager"
+                  - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-${Stage}-lead-researcher"
+                  - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-${Stage}-follow-up"
+                  - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-${Stage}-meeting-prep"
+                  - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-${Stage}-weekly-digest"
+                  - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-${Stage}-invoice-watcher"
+        - PolicyName: CloudWatchMetrics
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+
+  # ── Shared Lambda Layer ──────────────────────────────────────
+  SharedLayer:
+    Type: AWS::Serverless::LayerVersion
+    Metadata:
+      BuildMethod: python3.12
+    Properties:
+      LayerName: !Sub "${ProjectName}-${Stage}-shared"
+      Description: Shared code for all HireNova agents (BaseAgent, LLMClient, DB helpers, etc.)
+      ContentUri: ../layers/shared/
+      CompatibleRuntimes:
+        - python3.12
+      RetentionPolicy: Delete
+
+  # ── Inbox Manager Agent ──────────────────────────────────────
+  InboxManagerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Stage}-inbox-manager"
+      Handler: handler.handler
+      CodeUri: ../agents/inbox_manager/
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 300           # 5-minute cap — processing 25 emails + LLM calls
+      MemorySize: 512
+      Layers:
+        - !Ref SharedLayer
+      Environment:
+        Variables:
+          STAGE: !Ref Stage
+          USERS_TABLE: !Ref UsersTable
+          AGENTS_TABLE: !Ref AgentsTable
+          ACTIVITY_TABLE: !Ref ActivityTable
+          DRAFTS_TABLE: !Ref DraftsTable
+          CONTACTS_TABLE: !Ref ContactsTable
+          AGENT_MEMORY_TABLE: !Ref AgentMemoryTable
+          USER_TOKENS_TABLE: !Ref UserTokensTable
+          SECRETS_ARN: !Ref ApiKeysSecret
+          SES_SENDER_EMAIL: !Ref AdminEmail
+          LEAD_RESEARCHER_FUNCTION: !Sub "${ProjectName}-${Stage}-lead-researcher"
+          INVOICE_WATCHER_FUNCTION: !Sub "${ProjectName}-${Stage}-invoice-watcher"
+          DEFAULT_USER_ID: !Ref DefaultUserId
+      Events:
+        # EventBridge fires every 5 minutes and fans out per user.
+        # In Phase 1 (single user) the rule passes the user_id directly.
+        # In Phase 2+, a fan-out Lambda will enumerate users and invoke
+        # this function once per active user.
+        Schedule:
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+            Name: !Sub "${ProjectName}-${Stage}-inbox-manager-schedule"
+            Description: Trigger Inbox Manager every 5 minutes
+            Enabled: false   # manual-only mode — enable per-user via EventBridge Scheduler in Phase 2
+
+  # ── Lead Researcher Agent ─────────────────────────────────────
+  LeadResearcherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Stage}-lead-researcher"
+      Handler: handler.handler
+      CodeUri: ../agents/lead_researcher/
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 600           # Research loop: up to 4 web searches + 2 Sonnet calls
+      MemorySize: 512
+      Layers:
+        - !Ref SharedLayer
+      Environment:
+        Variables:
+          STAGE: !Ref Stage
+          USERS_TABLE: !Ref UsersTable
+          AGENTS_TABLE: !Ref AgentsTable
+          ACTIVITY_TABLE: !Ref ActivityTable
+          CONTACTS_TABLE: !Ref ContactsTable
+          AGENT_MEMORY_TABLE: !Ref AgentMemoryTable
+          USER_TOKENS_TABLE: !Ref UserTokensTable
+          SECRETS_ARN: !Ref ApiKeysSecret
+          SES_SENDER_EMAIL: !Ref AdminEmail
+      # No EventBridge trigger — invoked by Inbox Manager (async) or API Gateway (sync)
+
+  # ── Follow-Up Agent ───────────────────────────────────────────
+  FollowUpFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Stage}-follow-up"
+      Handler: handler.handler
+      CodeUri: ../agents/follow_up/
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 300           # Up to 20 contacts × (Gmail search + Sonnet call)
+      MemorySize: 512
+      Layers:
+        - !Ref SharedLayer
+      Environment:
+        Variables:
+          STAGE: !Ref Stage
+          USERS_TABLE: !Ref UsersTable
+          AGENTS_TABLE: !Ref AgentsTable
+          ACTIVITY_TABLE: !Ref ActivityTable
+          DRAFTS_TABLE: !Ref DraftsTable
+          CONTACTS_TABLE: !Ref ContactsTable
+          AGENT_MEMORY_TABLE: !Ref AgentMemoryTable
+          USER_TOKENS_TABLE: !Ref UserTokensTable
+          SECRETS_ARN: !Ref ApiKeysSecret
+          SES_SENDER_EMAIL: !Ref AdminEmail
+          DEFAULT_USER_ID: !Ref DefaultUserId
+      Events:
+        # Runs at 9 AM and 2 PM UTC — covers most business timezones.
+        # Phase 2: make this per-user with EventBridge Scheduler using their timezone.
+        MorningRun:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 9 * * ? *)
+            Name: !Sub "${ProjectName}-${Stage}-follow-up-morning"
+            Description: Follow-Up Agent morning run (9 AM UTC)
+            Enabled: false   # disabled during testing — use Run Now button instead
+        AfternoonRun:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 14 * * ? *)
+            Name: !Sub "${ProjectName}-${Stage}-follow-up-afternoon"
+            Description: Follow-Up Agent afternoon run (2 PM UTC)
+            Enabled: false   # disabled during testing — use Run Now button instead
+
+  # ── Weekly Digest Agent ───────────────────────────────────────
+  WeeklyDigestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Stage}-weekly-digest"
+      Handler: handler.handler
+      CodeUri: ../agents/weekly_digest/
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 120           # Activity query + Sonnet call + SES send
+      MemorySize: 256
+      Layers:
+        - !Ref SharedLayer
+      Environment:
+        Variables:
+          STAGE: !Ref Stage
+          USERS_TABLE: !Ref UsersTable
+          AGENTS_TABLE: !Ref AgentsTable
+          ACTIVITY_TABLE: !Ref ActivityTable
+          DRAFTS_TABLE: !Ref DraftsTable
+          CONTACTS_TABLE: !Ref ContactsTable
+          AGENT_MEMORY_TABLE: !Ref AgentMemoryTable
+          USER_TOKENS_TABLE: !Ref UserTokensTable
+          SECRETS_ARN: !Ref ApiKeysSecret
+          SES_SENDER_EMAIL: !Ref AdminEmail
+          DEFAULT_USER_ID: !Ref DefaultUserId
+      Events:
+        MondayMorning:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 7 ? * MON *)
+            Name: !Sub "${ProjectName}-${Stage}-weekly-digest-schedule"
+            Description: Send weekly digest every Monday at 7 AM UTC
+            Enabled: false   # disabled during testing — use Run Now button instead
+
+  # ── Meeting Prep Agent ────────────────────────────────────────
+  MeetingPrepFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Stage}-meeting-prep"
+      Handler: handler.handler
+      CodeUri: ../agents/meeting_prep/
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 300          # Research loop + Sonnet call per event (up to ~10 events)
+      MemorySize: 512
+      Layers:
+        - !Ref SharedLayer
+      Environment:
+        Variables:
+          STAGE: !Ref Stage
+          USERS_TABLE: !Ref UsersTable
+          AGENTS_TABLE: !Ref AgentsTable
+          ACTIVITY_TABLE: !Ref ActivityTable
+          DRAFTS_TABLE: !Ref DraftsTable
+          CONTACTS_TABLE: !Ref ContactsTable
+          AGENT_MEMORY_TABLE: !Ref AgentMemoryTable
+          USER_TOKENS_TABLE: !Ref UserTokensTable
+          SECRETS_ARN: !Ref ApiKeysSecret
+          SES_SENDER_EMAIL: !Ref AdminEmail
+          DEFAULT_USER_ID: !Ref DefaultUserId
+      Events:
+        # Poll every 15 minutes. The handler checks for events starting
+        # 45-90 min from now. Memory-based dedup prevents double-prepping.
+        Schedule:
+          Type: Schedule
+          Properties:
+            Schedule: rate(15 minutes)
+            Name: !Sub "${ProjectName}-${Stage}-meeting-prep-schedule"
+            Description: Check for upcoming meetings that need briefing (every 15 min)
+            Enabled: false   # disabled during testing — use Run Now button instead
+            # Phase 2: replace with per-user dynamic EventBridge Scheduler rules
+
+  # ── Digest API Function (GET /digest/latest) ─────────────────
+  DigestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Stage}-digest"
+      Handler: handler.handler
+      CodeUri: ../api/digest/
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 10
+      MemorySize: 128
+      Environment:
+        Variables:
+          STAGE: !Ref Stage
+          USERS_TABLE: !Ref UsersTable
+      Events:
+        GetLatest:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /digest/latest
+            Method: GET
+
+  # ── Auth Function (Google OAuth connect + callback) ──────────
+  AuthFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Stage}-auth"
+      Handler: handler.handler
+      CodeUri: ../api/auth/
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Layers:
+        - !Ref SharedLayer
+      Environment:
+        Variables:
+          STAGE: !Ref Stage
+          USER_TOKENS_TABLE: !Ref UserTokensTable
+          SECRETS_ARN: !Ref ApiKeysSecret
+          FRONTEND_URL: !If
+            - HasFrontendUrl
+            - !Ref FrontendUrl
+            - !Sub "https://${CloudFrontDistribution.DomainName}"
+          OAUTH_REDIRECT_BASE_URL: !If
+            - HasOAuthRedirectBaseUrl
+            - !Ref OAuthRedirectBaseUrl
+            - ""
+      Events:
+        GoogleConnect:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /auth/google/connect
+            Method: GET
+            # Protected — requires valid Cognito JWT
+        GoogleCallback:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /auth/google/callback
+            Method: GET
+            Auth:
+              Authorizer: NONE   # Public — Google calls this with no JWT
+
+  # ── Onboarding Function (profile save + agent activation) ─────
+  OnboardingFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Stage}-onboarding"
+      Handler: handler.handler
+      CodeUri: ../api/onboarding/
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Layers:
+        - !Ref SharedLayer
+      Environment:
+        Variables:
+          STAGE: !Ref Stage
+          USERS_TABLE: !Ref UsersTable
+          AGENTS_TABLE: !Ref AgentsTable
+          INBOX_MANAGER_FUNCTION: !Sub "${ProjectName}-${Stage}-inbox-manager"
+      Events:
+        SaveProfile:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /onboarding/profile
+            Method: POST
+        Activate:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /onboarding/activate
+            Method: POST
+
+  # ── Billing Function (POST /checkout, POST /webhook, GET /status) ──────────
+  BillingFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Stage}-billing"
+      Handler: handler.handler
+      CodeUri: ../api/billing/
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Layers:
+        - !Ref SharedLayer
+      Environment:
+        Variables:
+          STAGE: !Ref Stage
+          USERS_TABLE: !Ref UsersTable
+          ACTIVITY_TABLE: !Ref ActivityTable
+          SECRETS_ARN: !Ref ApiKeysSecret
+          FRONTEND_URL: !If
+            - HasFrontendUrl
+            - !Ref FrontendUrl
+            - !Sub "https://${CloudFrontDistribution.DomainName}"
+          STRIPE_PRO_PRICE_ID: !Ref StripePriceIdPro
+          STRIPE_BUSINESS_PRICE_ID: !Ref StripePriceIdBusiness
+      Events:
+        CheckoutSession:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /billing/checkout
+            Method: POST
+        BillingStatus:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /billing/status
+            Method: GET
+        StripeWebhook:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /billing/webhook
+            Method: POST
+            Auth:
+              Authorizer: NONE   # Public — Stripe signs the payload instead
+
+  # ── API Function (existing POC, kept for migration period) ──
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Stage}-api"
+      Handler: lambda_handler.handler
+      CodeUri: ../backend/
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 120
+      MemorySize: 512
+      Environment:
+        Variables:
+          STAGE: !Ref Stage
+          PROJECT_NAME: !Ref ProjectName
+          USERS_TABLE: !Ref UsersTable
+          AGENTS_TABLE: !Ref AgentsTable
+          ACTIVITY_TABLE: !Ref ActivityTable
+          DRAFTS_TABLE: !Ref DraftsTable
+          CONTACTS_TABLE: !Ref ContactsTable
+          AGENT_MEMORY_TABLE: !Ref AgentMemoryTable
+          USER_TOKENS_TABLE: !Ref UserTokensTable
+          SECRETS_ARN: !Ref ApiKeysSecret
+          COGNITO_USER_POOL_ID: !Ref UserPool
+          COGNITO_CLIENT_ID: !Ref UserPoolClient
+      Events:
+        ApiProxy:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: "/{proxy+}"
+            Method: ANY
+
+  ApiGateway:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub "${ProjectName}-${Stage}-api"
+      StageName: !Ref Stage
+      Cors:
+        AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization,X-Amz-Date,X-Api-Key'"
+        AllowOrigin: "'*'"
+        AllowCredentials: false
+      Auth:
+        DefaultAuthorizer: CognitoAuth
+        AddDefaultAuthorizerToCorsPreflight: false
+        Authorizers:
+          CognitoAuth:
+            UserPoolArn: !GetAtt UserPool.Arn
+      GatewayResponses:
+        DEFAULT_4XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: "'*'"
+              Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+              Access-Control-Allow-Methods: "'GET,POST,PUT,DELETE,OPTIONS'"
+        DEFAULT_5XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: "'*'"
+              Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+              Access-Control-Allow-Methods: "'GET,POST,PUT,DELETE,OPTIONS'"
+        UNAUTHORIZED:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: "'*'"
+              Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+              Access-Control-Allow-Methods: "'GET,POST,PUT,DELETE,OPTIONS'"
+        ACCESS_DENIED:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: "'*'"
+              Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+              Access-Control-Allow-Methods: "'GET,POST,PUT,DELETE,OPTIONS'"
+      TracingEnabled: true
+
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-${Stage}-frontend-${AWS::AccountId}"
+      # No WebsiteConfiguration — CloudFront serves the SPA and handles 404→index.html routing
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # Grant CloudFront OAC read-only access; no public internet access to the bucket
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipal
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "arn:aws:s3:::${FrontendBucket}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}"
+
+  # ── CloudFront Origin Access Control (OAC) ────────────────────
+  # OAC is the modern replacement for OAI — uses SigV4 signing, no shared credentials
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${ProjectName}-${Stage}-s3-oac"
+        Description: OAC for HireNova frontend S3 bucket
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # ── CloudFront Distribution ────────────────────────────────────
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub "HireNova ${Stage} frontend"
+        Enabled: true
+        DefaultRootObject: index.html
+        HttpVersion: http2
+        PriceClass: PriceClass_100   # US + Canada + Europe — cheapest tier
+        Origins:
+          - Id: S3Origin
+            # Use regional domain (required for OAC; website endpoint not supported)
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            S3OriginConfig:
+              OriginAccessIdentity: ""   # empty string required when using OAC
+            OriginAccessControlId: !GetAtt CloudFrontOAC.Id
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          # AWS managed CachingOptimized policy (ID is a well-known constant)
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+        # React SPA — any path not found in S3 should serve index.html
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 0
+
+  # ── SES Email Identity ────────────────────────────────────────
+  # Verifies the admin email address so SES (sandbox mode) can send notifications.
+  # CloudFormation creates the identity and SES sends a verification email to AdminEmail.
+  # For production: add an SES domain identity for hirenova.ai and configure DKIM in Route 53.
+  SESAdminEmailIdentity:
+    Type: AWS::SES::EmailIdentity
+    Properties:
+      EmailIdentity: !Ref AdminEmail
+
+  # ── Invoice Watcher Agent ──────────────────────────────────────
+  # Event-driven: invoked by Inbox Manager when an email is classified as "invoice".
+  # No EventBridge schedule — triggered via Lambda.InvokeFunction (async) from Inbox Manager.
+  InvoiceWatcherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Stage}-invoice-watcher"
+      Handler: handler.handler
+      CodeUri: ../agents/invoice_watcher/
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      Layers:
+        - !Ref SharedLayer
+      Environment:
+        Variables:
+          STAGE: !Ref Stage
+          USERS_TABLE: !Ref UsersTable
+          AGENTS_TABLE: !Ref AgentsTable
+          ACTIVITY_TABLE: !Ref ActivityTable
+          DRAFTS_TABLE: !Ref DraftsTable
+          CONTACTS_TABLE: !Ref ContactsTable
+          AGENT_MEMORY_TABLE: !Ref AgentMemoryTable
+          USER_TOKENS_TABLE: !Ref UserTokensTable
+          SECRETS_ARN: !Ref ApiKeysSecret
+          SES_SENDER_EMAIL: !Ref AdminEmail
+
+  HighInvocationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-high-invocations"
+      AlarmDescription: Alert when Lambda invocations approach free tier limit
+      MetricName: Invocations
+      Namespace: AWS/Lambda
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ApiFunction
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: 30000
+      ComparisonOperator: GreaterThanThreshold
+
+Outputs:
+  BillingFunctionArn:
+    Description: Billing Lambda ARN
+    Value: !GetAtt BillingFunction.Arn
+  DigestFunctionArn:
+    Description: Digest API Lambda ARN
+    Value: !GetAtt DigestFunction.Arn
+  WeeklyDigestFunctionArn:
+    Description: Weekly Digest Agent Lambda ARN
+    Value: !GetAtt WeeklyDigestFunction.Arn
+  MeetingPrepFunctionArn:
+    Description: Meeting Prep Agent Lambda ARN
+    Value: !GetAtt MeetingPrepFunction.Arn
+  AuthFunctionArn:
+    Description: Auth Lambda ARN
+    Value: !GetAtt AuthFunction.Arn
+  OnboardingFunctionArn:
+    Description: Onboarding Lambda ARN
+    Value: !GetAtt OnboardingFunction.Arn
+  InboxManagerFunctionArn:
+    Description: Inbox Manager Lambda ARN
+    Value: !GetAtt InboxManagerFunction.Arn
+  LeadResearcherFunctionArn:
+    Description: Lead Researcher Lambda ARN
+    Value: !GetAtt LeadResearcherFunction.Arn
+  FollowUpFunctionArn:
+    Description: Follow-Up Agent Lambda ARN
+    Value: !GetAtt FollowUpFunction.Arn
+  SharedLayerArn:
+    Description: Shared Lambda layer ARN
+    Value: !Ref SharedLayer
+  ApiUrl:
+    Description: API Gateway endpoint URL
+    Value: !Sub "https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/${Stage}"
+  FrontendUrl:
+    Description: Frontend URL (CloudFront HTTPS endpoint)
+    Value: !Sub "https://${CloudFrontDistribution.DomainName}"
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Description: Cognito App Client ID
+    Value: !Ref UserPoolClient
+  FrontendBucketName:
+    Description: S3 bucket name for frontend deployment
+    Value: !Ref FrontendBucket
+  InvoiceWatcherFunctionArn:
+    Description: Invoice Watcher Agent Lambda ARN
+    Value: !GetAtt InvoiceWatcherFunction.Arn
+  CloudFrontDomain:
+    Description: CloudFront distribution domain name (use this as your frontend URL)
+    Value: !Sub "https://${CloudFrontDistribution.DomainName}"
+  CloudFrontDistributionId:
+    Description: CloudFront distribution ID (needed for cache invalidation on deploy)
+    Value: !Ref CloudFrontDistribution
